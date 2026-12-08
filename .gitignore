@@ -1,0 +1,16 @@
+.env
+.env.*
+!.env.example
+/node_modules/
+/.next/
+/data/
+/backups/
+/test-results/
+/playwright-report/
+*.sqlite
+*.sqlite-*
+*.db
+*.db-*
+*.backup
+*.tsbuildinfo
+next-env.d.ts
