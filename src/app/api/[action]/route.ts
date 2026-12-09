@@ -5,7 +5,7 @@ import { CalculationError } from '@/server/calculation';
 import { conversations } from '@/server/schema';
 import { type AgentEvent, runAgent } from '@/server/agent';
 import {
-  createConversation, currency, entities, getFormula, history, list, mutate, operations,
+  createConversation, createQuoteFormulaDraft, currency, defaultFormulaUseCount, entities, getFormula, history, list, mutate, operations,
   parametersSchema, preview, RequestError, requireConversation, submitDraft,
 } from '@/server/services';
 
@@ -34,18 +34,32 @@ export async function GET(request: Request, context: Context) {
   try {
     const { action } = await context.params;
     const params = new URL(request.url).searchParams;
-    if (action === 'records') return Response.json({ rows: list(entities.parse(params.get('entity')), (params.get('q') ?? '').slice(0, 120)), currency });
+    if (action === 'records') {
+      const entity = entities.parse(params.get('entity'));
+      const rows = list(entity, (params.get('q') ?? '').slice(0, 120));
+      return Response.json({ rows, currency, defaultUseCount: entity === 'formulas' ? defaultFormulaUseCount() : undefined });
+    }
     if (action === 'conversations') return Response.json(database().db.select().from(conversations).orderBy(desc(conversations.updatedAt)).all());
-    if (action === 'history') return Response.json(history(uuid.parse(params.get('id'))));
+    if (action === 'history') {
+      const cursor = z.coerce.number().int().positive().optional();
+      const before = cursor.parse(params.get('before') ?? undefined);
+      const through = cursor.parse(params.get('through') ?? undefined);
+      return Response.json(history(uuid.parse(params.get('id')), database().db, { before, through }));
+    }
     return Response.json({ error: '接口不存在' }, { status: 404 });
   } catch (error) {
     return errorResponse(error);
   }
 }
 
+const runningChats = new Map<string, AbortController>();
+
 function stream(request: Request, conversationId: string, prompt: string) {
   requireConversation(conversationId);
+  runningChats.get(conversationId)?.abort();
   const abort = new AbortController();
+  runningChats.set(conversationId, abort);
+  let cancelled = false;
   const signal = AbortSignal.any([abort.signal, request.signal]);
   const encoder = new TextEncoder();
   return new Response(new ReadableStream({
@@ -61,10 +75,11 @@ function stream(request: Request, conversationId: string, prompt: string) {
           ? error.message : '聊天请求失败，请重试。';
         send({ type: 'error', message });
       } finally {
-        if (!abort.signal.aborted) controller.close();
+        if (runningChats.get(conversationId) === abort) runningChats.delete(conversationId);
+        if (!cancelled) controller.close();
       }
     },
-    cancel() { abort.abort(); },
+    cancel() { cancelled = true; abort.abort(); },
   }), { headers: { 'Content-Type': 'application/x-ndjson; charset=utf-8', 'Cache-Control': 'no-store' } });
 }
 
@@ -91,6 +106,10 @@ export async function POST(request: Request, context: Context) {
       const input = z.object({ id: uuid, prompt: z.string().trim().min(1).max(4000) }).parse(body);
       return stream(request, input.id, input.prompt);
     }
+    if (action === 'quote-formula') {
+      const input = z.object({ conversationId: uuid, quoteDraftId: uuid, values }).parse(body);
+      return Response.json(createQuoteFormulaDraft(input.conversationId, input.values, input.quoteDraftId), { status: 201 });
+    }
     if (action === 'draft') {
       const input = z.object({ conversationId: uuid, id: uuid, values }).parse(body);
       return Response.json(submitDraft(input.conversationId, input.id, input.values));
@@ -101,8 +120,9 @@ export async function POST(request: Request, context: Context) {
       return Response.json(mutate(input.entity, input.operation, input.values, input.id, input.revision));
     }
     if (action === 'preview') {
-      const input = z.object({ formulaId: uuid.nullable(), parameters: parametersSchema.optional() }).parse(body);
-      return Response.json(preview(getFormula(input.formulaId).expression, input.parameters));
+      const input = z.object({ formulaId: uuid.nullable(), expression: z.string().trim().min(1).max(300).optional(), parameters: parametersSchema.optional() }).parse(body);
+      const expression = input.expression ?? getFormula(input.formulaId).expression;
+      return Response.json({ expression, ...preview(expression, input.parameters) });
     }
     return Response.json({ error: '接口不存在' }, { status: 404 });
   } catch (error) {

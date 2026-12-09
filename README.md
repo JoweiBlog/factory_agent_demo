@@ -51,6 +51,14 @@ py -m venv data/embedding-venv
 
 聊天提交通过服务端草稿 ID 和幂等键关联待办操作。事务中完成写入和记录结果，重复提交返回同一结果。修改和删除展示目标记录与影响，提交时校验记录版本。网络中断后可凭草稿和提交状态恢复。
 
+## 扩展聊天组件
+
+Agent 回复通过 Streamdown 增量渲染。要插入业务组件，在 `src/app/agent-markdown.tsx` 注册 React 组件和允许的标签、属性，再在 `src/server/agent.ts` 约定模型何时输出该标签。组件应自行校验属性。订单引用可以用真实订单 UUID 打开后台筛选结果，订单写入仍由现有表单确认。
+
+```html
+<order-ref order-id="订单 UUID" label="查看订单"></order-ref>
+```
+
 ## 验证流程
 
 ```powershell

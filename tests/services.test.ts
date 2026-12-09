@@ -10,7 +10,7 @@ import { parseFormula } from '../src/server/calculation';
 import { openStore } from '../src/server/db';
 import { quoteSnapshots } from '../src/server/schema';
 import { enableIndex, nearest, search, synchronize } from '../src/server/semantic';
-import { addMessage, createConversation, createDraft, history, list, mutate, recommend, submitDraft, summarize } from '../src/server/services';
+import { addMessage, createConversation, createDraft, createQuoteFormulaDraft, defaultFormulaUseCount, history, list, mutate, recommend, submitDraft, summarize } from '../src/server/services';
 
 const order = { customer: '示例', product: '钢件', quantity: 5, dueDate: '2020-01-01', notes: '按重量计价' };
 
@@ -135,4 +135,48 @@ test('SSE parser combines split UTF-8 text and incremental tool arguments', asyn
   assert.deepEqual(deltas, ['收到']);
   assert.deepEqual(result.calls, [{ id: 'call1', type: 'function', function: { name: 'search_records', arguments: '{"entity":"orders"}' } }]);
   await assert.rejects(consumeCompletion(new Response('data: {}\n'), () => undefined), /中断/);
+});
+
+test('confirms a new formula before resuming and separately submitting the quote', () => {
+  const { db, sqlite } = openStore(':memory:');
+  try {
+    const conversation = createConversation(db);
+    const quote = createDraft(conversation.id, 'quotes', 'create', {
+      customer: '客户', product: '工件', scenario: '机加工',
+    }, undefined, db);
+    const formula = createQuoteFormulaDraft(conversation.id, {
+      name: '重量计价', expression: '重量 * 单价',
+    }, quote.id, db);
+    assert.throws(() => submitDraft(conversation.id, quote.id, {
+      formulaId: null, parameters: {},
+    }, db), /请先确认保存新公式/);
+    assert.throws(() => submitDraft(conversation.id, formula.id, { expression: 'foo()' }, db));
+    assert.equal(list('formulas', '', db).length, 0);
+    assert.equal(list('quotes', '', db).length, 0);
+
+    const confirmed = submitDraft(conversation.id, formula.id, {}, db);
+    assert.equal(list('quotes', '', db).length, 0);
+    assert.equal(recommend('机加工', db)[0].id, confirmed.id);
+    assert.equal(submitDraft(conversation.id, formula.id, {}, db).replayed, true);
+    const resumed = history(conversation.id, db).drafts.find((row) => row.id === quote.id);
+    assert.equal(resumed?.values.confirmedFormulaId, confirmed.id);
+    assert.equal(resumed?.values.pendingFormulaDraftId, undefined);
+    assert.equal(resumed?.values.customer, '客户');
+    const result = submitDraft(conversation.id, quote.id, {
+      formulaId: confirmed.id, parameters: { 重量: '3', 单价: '12' },
+    }, db);
+    const [issued] = list('quotes', result.id, db);
+    assert.ok('cents' in issued && issued.cents === 3600);
+
+    const next = createDraft(conversation.id, 'quotes', 'create', {
+      customer: '客户', product: '工件', scenario: '机加工',
+      customFormula: { name: '重量计价', expression: '重量 * 单价 + 加工费' },
+    }, undefined, db);
+    assert.equal(next.entity, 'formulas');
+    const second = submitDraft(conversation.id, next.id, {}, db);
+    assert.notEqual(second.id, confirmed.id);
+    assert.equal(list('quotes', '', db).length, 1);
+    assert.equal(recommend('机加工', db)[0].id, confirmed.id);
+    assert.equal(defaultFormulaUseCount(db), 0);
+  } finally { sqlite.close(); }
 });

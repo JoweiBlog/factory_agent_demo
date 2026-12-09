@@ -1,16 +1,19 @@
 'use client';
 
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { Virtuoso, type VirtuosoHandle } from 'react-virtuoso';
+import { AgentMarkdown } from './agent-markdown';
 
 type Entity = 'orders' | 'quotes' | 'formulas';
 type Operation = 'create' | 'update' | 'delete';
 type Values = Record<string, unknown>;
 type RecordRow = Values & { id: string; revision: number };
-type Formula = RecordRow & { name: string; scenario: string; expression: string };
+type Formula = RecordRow & { name: string; scenario: string; expression: string; useCount: number };
 type Conversation = { id: string; title: string };
-type Draft = { id: string; entity: Entity; operation: Operation; values: Values; resultId: string | null };
+type Draft = { id: string; entity: Entity; operation: Operation; values: Values; resultId: string | null; targetId: string | null };
 type Message = { id: number; text: string; role: string; draftId: string | null };
-type History = { messages: Message[]; drafts: Draft[] };
+type History = { messages: Message[]; drafts: Draft[]; nextBefore: number | null };
+type LoadedHistory = History & { firstItemIndex: number };
 type EditorState = { entity: Entity; operation: Operation; row?: RecordRow };
 
 const labels = { orders: '订单', quotes: '报价单', formulas: '报价公式' };
@@ -22,7 +25,24 @@ const numberFormat = (value: number, currency: string) => new Intl.NumberFormat(
 }).format(value / 100);
 const string = (value: unknown) => typeof value === 'string' || typeof value === 'number' ? String(value) : '';
 const errorText = (error: unknown) => error instanceof Error ? error.message : '操作失败';
-const emptyHistory: History = { messages: [], drafts: [] };
+const emptyHistory: LoadedHistory = { messages: [], drafts: [], nextBefore: null, firstItemIndex: 1_000_000_000 };
+const pendingMessage: Message = { id: 0, role: 'assistant', text: '', draftId: null };
+
+function mergeHistory(current: LoadedHistory, page: History, prepend = false): LoadedHistory {
+  if (!current.messages.length) return { ...current, ...page };
+  const messages = new Map(current.messages.map((message) => [message.id, message]));
+  const drafts = new Map(current.drafts.map((draft) => [draft.id, draft]));
+  for (const message of page.messages) messages.set(message.id, message);
+  for (const draft of page.drafts) {
+    if (!drafts.get(draft.id)?.resultId || draft.resultId) drafts.set(draft.id, draft);
+  }
+  return {
+    messages: [...messages.values()].sort((left, right) => left.id - right.id),
+    drafts: [...drafts.values()],
+    nextBefore: prepend ? page.nextBefore : current.nextBefore,
+    firstItemIndex: current.firstItemIndex - (prepend ? messages.size - current.messages.length : 0),
+  };
+}
 
 async function api<T>(path: string, body?: unknown): Promise<T> {
   const response = await fetch('/api/' + path, body === undefined ? { cache: 'no-store' } : {
@@ -33,9 +53,10 @@ async function api<T>(path: string, body?: unknown): Promise<T> {
   return result;
 }
 
-function Editor({ entity, operation, initial, formulas, submit, cancel, draftId }: {
-  entity: Entity; operation: Operation; initial: Values; formulas: Formula[]; draftId?: string;
+function Editor({ entity, operation, initial, formulas, defaultUseCount, formulaOptionsReady, submit, cancel, draftId, onAddFormula, onFormulaSaved }: {
+  entity: Entity; operation: Operation; initial: Values; formulas: Formula[]; defaultUseCount: number; formulaOptionsReady: boolean; draftId?: string;
   submit: (values: Values) => Promise<void>; cancel?: () => void;
+  onAddFormula?: (values: Values) => Promise<void>; onFormulaSaved?: () => void;
 }) {
   const cacheKey = draftId ? 'factory-draft:' + draftId : '';
   const [saved] = useState(() => {
@@ -43,17 +64,37 @@ function Editor({ entity, operation, initial, formulas, submit, cancel, draftId 
     try { return JSON.parse(localStorage.getItem(cacheKey) ?? 'null') as { values: Values; parameters: Record<string, string> } | null; }
     catch { return null; }
   });
-  const [values, setValues] = useState<Values>(saved?.values ?? initial);
+  const [values, setValues] = useState<Values>(() => {
+    const startingValues = saved?.values ?? initial;
+    if (entity !== 'quotes' || operation !== 'create') return startingValues;
+    const confirmed = initial.confirmedFormulaId;
+    if (confirmed && startingValues.appliedFormulaId !== confirmed) {
+      return { ...startingValues, formulaId: confirmed, scenario: initial.scenario, appliedFormulaId: confirmed,
+        formulaSelectionConfirmed: true, customFormula: null };
+    }
+    return { ...startingValues, formulaId: startingValues.formulaSelectionConfirmed ? startingValues.formulaId : undefined,
+      customFormula: onAddFormula ? null : startingValues.customFormula };
+  });
   const [parameters, setParameters] = useState<Record<string, string>>(
     saved?.parameters ?? (initial.parameters && typeof initial.parameters === 'object'
       ? Object.fromEntries(Object.entries(initial.parameters).map(([key, value]) => [key, string(value)])) : {}),
   );
   const [fields, setFields] = useState<string[]>([]);
+  const [formulaExpression, setFormulaExpression] = useState('');
   const [estimate, setEstimate] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [loadingFormula, setLoadingFormula] = useState(entity === 'quotes' && operation !== 'delete');
-  const formulaId = string(values.formulaId) || null;
+  const scenario = string(values.scenario).trim();
+  const formulaOptions = formulas.filter((formula) =>
+    !scenario || formula.scenario === scenario || formula.id === values.formulaId);
+  const formulaChoice = values.formulaId === null ? 'default' : string(values.formulaId) ||
+    (operation === 'create' && (!formulaOptionsReady || formulaOptions.length) ? '' : 'default');
+  const formulaId = formulaChoice === 'default' ? null : formulaChoice || null;
+  const customFormula = values.customFormula && typeof values.customFormula === 'object'
+    ? values.customFormula as { name?: string; expression?: string } : null;
+  const editingFormula = customFormula !== null;
+  const customExpression = string(customFormula?.expression);
 
   useEffect(() => {
     if (!cacheKey) return;
@@ -64,23 +105,63 @@ function Editor({ entity, operation, initial, formulas, submit, cancel, draftId 
   useEffect(() => {
     if (entity !== 'quotes' || operation === 'delete') return;
     let active = true;
-    api<{ variables: string[] }>('preview', { formulaId }).then((result) => {
-      if (active) { setFields(result.variables); setLoadingFormula(false); }
-    }).catch((problem) => { if (active) setError(errorText(problem)); });
-    return () => { active = false; };
-  }, [entity, operation, formulaId]);
+    setLoadingFormula(true);
+    setEstimate('');
+    setError('');
+    if (!editingFormula && !formulaChoice) {
+      setFields([]);
+      setFormulaExpression('');
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (editingFormula && !customExpression.trim()) {
+        setFields([]);
+        return;
+      }
+      api<{ variables: string[]; expression: string }>('preview', {
+        formulaId, expression: editingFormula ? customExpression : undefined,
+      }).then((result) => {
+        if (!active) return;
+        setFields(result.variables);
+        setFormulaExpression(result.expression);
+        setLoadingFormula(false);
+      }).catch((problem) => {
+        if (active) {
+          setFields([]);
+          setError(errorText(problem));
+        }
+      });
+    }, editingFormula ? 250 : 0);
+    return () => { active = false; clearTimeout(timer); };
+  }, [entity, operation, formulaChoice, formulaId, editingFormula, customExpression]);
 
   function field(key: string, label: string, type = 'text') {
     return <label>{label}<input required type={type} value={string(values[key])} maxLength={key === 'expression' ? 300 : 120}
       min={type === 'number' ? 1 : undefined}
-      onChange={(event) => setValues({ ...values, [key]: type === 'number' ? event.target.valueAsNumber || '' : event.target.value })} /></label>;
+      onChange={(event) => {
+        const value = event.target.value;
+        if (key === 'scenario' && entity === 'quotes' && operation === 'create' && !editingFormula) {
+          setValues({ ...values, scenario: value, formulaId: undefined, formulaSelectionConfirmed: false });
+          return;
+        }
+        setValues({ ...values, [key]: type === 'number' ? event.target.valueAsNumber || '' : value });
+      }} /></label>;
   }
 
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (entity === 'quotes' && operation !== 'delete' && (loadingFormula || (!formulaChoice && !editingFormula))) return;
     setError('');
     setBusy(true);
     try {
+      if (entity === 'quotes' && editingFormula) {
+        const formula = await api<Formula>('records', { entity: 'formulas', operation: 'create',
+          values: { ...customFormula, scenario },
+        });
+        setValues({ ...values, formulaId: formula.id, formulaSelectionConfirmed: true, customFormula: null });
+        onFormulaSaved?.();
+        return;
+      }
       await submit(entity === 'quotes' ? { ...values, formulaId, parameters } : values);
       if (cacheKey) {
         try { localStorage.removeItem(cacheKey); } catch { /* Submission already succeeded. */ }
@@ -90,11 +171,24 @@ function Editor({ entity, operation, initial, formulas, submit, cancel, draftId 
     finally { setBusy(false); }
   }
 
+  async function addFormula() {
+    if (!onAddFormula) {
+      setValues({ ...values, customFormula: editingFormula ? null : { name: '', expression: formulaId ? formulaExpression : '' } });
+      return;
+    }
+    setError('');
+    setBusy(true);
+    try {
+      await onAddFormula({ scenario, expression: formulaId ? formulaExpression : '' });
+    } catch (problem) { setError(errorText(problem)); }
+    finally { setBusy(false); }
+  }
+
   async function trial() {
     setEstimate('');
     setError('');
     try {
-      const result = await api<{ cents: number; currency: string }>('preview', { formulaId, parameters });
+      const result = await api<{ cents: number; currency: string }>('preview', { formulaId, parameters, expression: editingFormula ? customExpression : undefined });
       setEstimate(numberFormat(result.cents, result.currency));
     } catch (problem) { setError(errorText(problem)); }
   }
@@ -103,40 +197,55 @@ function Editor({ entity, operation, initial, formulas, submit, cancel, draftId 
     {operation === 'delete' ? <p>删除 {string(initial.customer)} {string(initial.product)} 这条{labels[entity]}记录？</p>
       : <>
         <div className="fields">
-          {entity !== 'formulas' && <>{field('customer', '客户')}{field('product', '产品')}</>}
+          {entity !== 'formulas' && !editingFormula && <>{field('customer', '客户')}{field('product', '产品')}</>}
           {entity === 'orders' && <>{field('quantity', '数量', 'number')}{field('dueDate', '交期', 'date')}</>}
           {entity === 'formulas' && field('name', '公式名称')}
           {entity !== 'orders' && field('scenario', '报价场景')}
           {entity === 'formulas' && field('expression', '公式表达式')}
-          {entity !== 'formulas' && <label>状态<select value={string(values.status) || (entity === 'quotes' ? '草稿' : '待处理')}
+          {entity !== 'formulas' && !editingFormula && <label>状态<select value={string(values.status) || (entity === 'quotes' ? '草稿' : '待处理')}
             onChange={(event) => setValues({ ...values, status: event.target.value })}>
             {(entity === 'quotes' ? quoteStatuses : orderStatuses).map((status) => <option key={status}>{status}</option>)}
           </select></label>}
-          {entity === 'quotes' && <label>报价公式<select value={formulaId ?? ''}
+          {entity === 'quotes' && !editingFormula && <label>报价公式<select aria-label="报价公式" required disabled={!formulaOptionsReady} value={formulaChoice}
             onChange={(event) => {
               setEstimate(''); setError(''); setLoadingFormula(true);
-              setValues({ ...values, formulaId: event.target.value || null });
+              const selected = formulas.find((formula) => formula.id === event.target.value);
+              setValues({ ...values, formulaId: selected?.id ?? (event.target.value === 'default' ? null : undefined),
+                scenario: selected?.scenario ?? values.scenario, formulaSelectionConfirmed: true,
+              });
             }}>
-            <option value="">默认报价公式</option>
-            {formulas.map((formula) => <option key={formula.id} value={formula.id}>{formula.name} · {formula.scenario}</option>)}
+            {(!formulaOptionsReady || formulaOptions.length > 0) && <option value="" disabled>{formulaOptionsReady ? '请选择公式' : '正在加载公式…'}</option>}
+            {[...formulaOptions.map((formula) => ({
+              value: formula.id, label: formula.name + ' · ' + formula.scenario + ' · ' + formula.expression, count: formula.useCount,
+            })), { value: 'default', label: '内置默认公式（只读）', count: defaultUseCount }]
+              .sort((left, right) => right.count - left.count)
+              .map((option) => <option key={option.value} value={option.value}>{option.label} · 使用 {option.count} 次</option>)}
           </select></label>}
         </div>
         {entity === 'quotes' && <div className="formula">
-          <code>{formulas.find((formula) => formula.id === formulaId)?.expression || '(材料单价 * 用量 + 加工费) * (1 + 加价率)'}</code>
-          <div className="fields">{fields.map((key) => <label key={key}>{key}<input required inputMode="decimal"
+          {editingFormula ? <div className="fields">
+            <label>新公式名称<input required maxLength={120} value={string(customFormula?.name)}
+              onChange={(event) => setValues({ ...values, customFormula: { ...customFormula, name: event.target.value } })} /></label>
+            <label>新公式表达式<input required maxLength={300} value={customExpression}
+              onChange={(event) => setValues({ ...values, customFormula: { ...customFormula, expression: event.target.value } })} /></label>
+          </div> : formulaChoice && <code>{formulaExpression}</code>}
+          <button type="button" disabled={busy} onClick={() => void addFormula()}>{editingFormula ? '选择已有公式' : '新增自定义公式'}</button>
+          {!editingFormula && <><div className="fields">{fields.map((key) => <label key={key}>{key}<input required inputMode="decimal"
             value={parameters[key] ?? ''} maxLength={40}
             onChange={(event) => { setEstimate(''); setParameters({ ...parameters, [key]: event.target.value }); }} /></label>)}</div>
-          <button type="button" onClick={trial} disabled={loadingFormula}>试算</button>
-          {estimate && <output>{estimate}</output>}
+          <button type="button" onClick={trial} disabled={loadingFormula || (!formulaChoice && !editingFormula)}>试算</button>
+          {estimate && <output>{estimate}</output>}</>}
         </div>}
-        {entity !== 'formulas' && <label>备注<textarea value={string(values.notes)} maxLength={2000}
+        {entity !== 'formulas' && !editingFormula && <label>备注<textarea value={string(values.notes)} maxLength={2000}
           onChange={(event) => setValues({ ...values, notes: event.target.value })} /></label>}
       </>}
     {error && <p className="error" role="alert">{error}</p>}
     <div className="actions">
       {cancel && <button type="button" onClick={cancel} disabled={busy}>取消</button>}
-      <button className={operation === 'delete' ? 'danger' : 'primary'} disabled={busy || loadingFormula}>
-        {busy ? '提交中…' : operation === 'delete' ? '确认删除' : '确认保存'}
+      <button className={operation === 'delete' ? 'danger' : 'primary'} disabled={busy || loadingFormula || (entity === 'quotes' && operation === 'create' && !formulaChoice && !editingFormula)}>
+        {busy ? '提交中…' : operation === 'delete' ? '确认删除'
+          : editingFormula || (draftId && entity === 'formulas') ? '确认保存新公式'
+            : draftId && entity === 'quotes' && operation === 'create' ? '确认生成报价单' : '确认保存'}
       </button>
     </div>
   </form>;
@@ -146,6 +255,8 @@ export default function Page() {
   const [entity, setEntity] = useState<Entity>('orders');
   const [rows, setRows] = useState<RecordRow[]>([]);
   const [formulas, setFormulas] = useState<Formula[]>([]);
+  const [defaultUseCount, setDefaultUseCount] = useState(0);
+  const [formulaOptionsReady, setFormulaOptionsReady] = useState(false);
   const [query, setQuery] = useState('');
   const [currency, setCurrency] = useState('CNY');
   const [tableError, setTableError] = useState('');
@@ -154,14 +265,21 @@ export default function Page() {
   const [reload, setReload] = useState(0);
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [active, setActive] = useState('');
-  const [history, setHistory] = useState<History>(emptyHistory);
+  const [history, setHistory] = useState<LoadedHistory>(emptyHistory);
   const [prompt, setPrompt] = useState('');
   const [partial, setPartial] = useState('');
   const [chatError, setChatError] = useState('');
   const [sending, setSending] = useState(false);
-  const chatEnd = useRef<HTMLDivElement>(null);
+  const chatList = useRef<VirtuosoHandle>(null);
+  const atBottom = useRef(true);
+  const [showLatest, setShowLatest] = useState(false);
+  const loadingOlder = useRef<{ id: string; before: number } | null>(null);
   const session = useRef('');
   const historyRequest = useRef(0);
+  const activeReply = useRef<AbortController | null>(null);
+  const conversationCreation = useRef<Promise<string> | null>(null);
+
+  useEffect(() => () => activeReply.current?.abort(), []);
   const editorDialog = useRef<HTMLDialogElement>(null);
 
   useEffect(() => {
@@ -186,18 +304,22 @@ export default function Page() {
 
   useEffect(() => {
     let current = true;
-    api<{ rows: Formula[] }>('records?entity=formulas').then((result) => {
-      if (current) setFormulas(result.rows);
+    api<{ rows: Formula[]; defaultUseCount: number }>('records?entity=formulas').then((result) => {
+      if (!current) return;
+      setFormulas(result.rows);
+      setDefaultUseCount(result.defaultUseCount);
+      setFormulaOptionsReady(true);
     }).catch((error) => { if (current) setTableError(errorText(error)); });
     return () => { current = false; };
-  }, [reload]);
+  }, [reload, active]);
 
-  async function refreshHistory(id: string, options: { finishStream?: boolean; throughId?: number } = {}) {
+  async function refreshHistory(id: string, options: { finishStream?: boolean; throughId?: number; signal?: AbortSignal } = {}) {
     const request = ++historyRequest.current;
-    const result = await api<History>('history?id=' + id);
-    if (session.current === id && historyRequest.current === request) {
-      const throughId = options.throughId;
-      setHistory(throughId === undefined ? result : { ...result, messages: result.messages.filter((message) => message.id <= throughId) });
+    const params = new URLSearchParams({ id });
+    if (options.throughId !== undefined) params.set('through', String(options.throughId));
+    const result = await api<History>('history?' + params);
+    if (!options.signal?.aborted && session.current === id && historyRequest.current === request) {
+      setHistory((current) => mergeHistory(current, result));
       if (options.finishStream) setPartial('');
     }
   }
@@ -209,8 +331,30 @@ export default function Page() {
   }, [active]);
 
   useEffect(() => {
-    chatEnd.current?.scrollIntoView({ block: 'nearest' });
-  }, [history.messages.length, partial]);
+    if (!partial || !atBottom.current) return;
+    const frame = requestAnimationFrame(() => {
+      if (atBottom.current) chatList.current?.autoscrollToBottom();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [partial]);
+
+  async function loadOlder() {
+    const before = history.nextBefore;
+    const id = session.current;
+    if (!id || before === null || loadingOlder.current) return;
+    const request = { id, before };
+    loadingOlder.current = request;
+    try {
+      const page = await api<History>('history?' + new URLSearchParams({ id, before: String(before) }));
+      if (loadingOlder.current === request) {
+        setHistory((current) => current.nextBefore === before ? mergeHistory(current, page, true) : current);
+      }
+    } catch (error) {
+      if (loadingOlder.current === request) setChatError(errorText(error));
+    } finally {
+      if (loadingOlder.current === request) loadingOlder.current = null;
+    }
+  }
 
   useEffect(() => {
     if (editor && !editorDialog.current?.open) editorDialog.current?.showModal();
@@ -220,6 +364,9 @@ export default function Page() {
   function selectConversation(id: string) {
     if (session.current === id) return;
     session.current = id;
+    loadingOlder.current = null;
+    atBottom.current = true;
+    setShowLatest(false);
     setHistory(emptyHistory);
     setChatError('');
     setActive(id);
@@ -234,47 +381,77 @@ export default function Page() {
 
   async function send(event: FormEvent) {
     event.preventDefault();
-    if (!prompt.trim() || sending) return;
+    const message = prompt.trim();
+    if (!message) return;
+    activeReply.current?.abort();
+    const reply = new AbortController();
+    activeReply.current = reply;
+    const { signal } = reply;
+    setPrompt('');
     setSending(true);
     setChatError('');
     setPartial('');
     try {
-      const id = session.current || await newConversation();
-      const response = await fetch('/api/chat', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id, prompt }) });
+      const id = session.current || await (conversationCreation.current ??= newConversation().finally(() => {
+        conversationCreation.current = null;
+      }));
+      signal.throwIfAborted();
+      const response = await fetch('/api/chat', { method: 'POST', headers: { 'Content-Type': 'application/json' }, signal,
+        body: JSON.stringify({ id, prompt: message }) });
       if (!response.ok || !response.body) throw new Error('聊天请求失败');
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
       let pending = '';
       let finished = false;
+      let pendingDelta = '';
+      let deltaFrame: number | undefined;
       try {
         while (!finished) {
           const chunk = await reader.read();
+          signal.throwIfAborted();
           if (chunk.done) break;
           pending += decoder.decode(chunk.value, { stream: true });
           const lines = pending.split('\n');
           pending = lines.pop() ?? '';
           for (const line of lines) {
+            signal.throwIfAborted();
             const item = JSON.parse(line) as { type: string; delta?: string; message?: string; throughId?: number };
             if (item.type === 'error') throw new Error(item.message);
             if (item.type === 'refresh') {
-              setPrompt('');
-              await refreshHistory(id, { throughId: item.throughId });
+              await refreshHistory(id, { throughId: item.throughId, signal });
             }
-            if (item.type === 'text') setPartial((text) => text + (item.delta ?? ''));
+            if (item.type === 'text') {
+              pendingDelta += item.delta ?? '';
+              if (deltaFrame === undefined) deltaFrame = requestAnimationFrame(() => {
+                deltaFrame = undefined;
+                const delta = pendingDelta;
+                pendingDelta = '';
+                if (!signal.aborted) setPartial((text) => text + delta);
+              });
+            }
             if (item.type === 'done') finished = true;
           }
         }
         if (!finished) throw new Error('聊天连接已中断');
       } finally {
+        if (deltaFrame !== undefined) cancelAnimationFrame(deltaFrame);
         await reader.cancel().catch(() => undefined);
         reader.releaseLock();
-        await refreshHistory(id, { finishStream: true });
+        if (!signal.aborted) await refreshHistory(id, { finishStream: true, signal });
       }
-      setPrompt('');
-      setConversations(await api<Conversation[]>('conversations'));
-    } catch (error) { setChatError(errorText(error)); }
-    finally { setPartial(''); setSending(false); }
+      if (!signal.aborted) {
+        const items = await api<Conversation[]>('conversations');
+        if (!signal.aborted) setConversations(items);
+      }
+    } catch (error) {
+      if (!signal.aborted) setChatError(errorText(error));
+    } finally {
+      if (activeReply.current === reply) {
+        activeReply.current = null;
+        setPartial('');
+        setSending(false);
+      }
+    }
   }
 
   async function saveRecord(values: Values) {
@@ -284,6 +461,15 @@ export default function Page() {
     setEditor(null);
     setReload((value) => value + 1);
   }
+
+  const openOrder = useCallback((id: string) => {
+    setEntity('orders');
+    setQuery(id);
+  }, []);
+
+  const draftsById = useMemo(() => new Map(history.drafts.map((draft) => [draft.id, draft])), [history.drafts]);
+  const messageItems = useMemo(() => sending ? [...history.messages, pendingMessage] : history.messages,
+    [history.messages, sending]);
 
   return <main className="workspace">
     <section className="admin" aria-label="管理后台">
@@ -332,45 +518,78 @@ export default function Page() {
         {conversations.map((conversation) => <option key={conversation.id} value={conversation.id}>{conversation.title}</option>)}
       </select></label>
       <div className="messages" aria-label="会话消息">
-        {!history.messages.length && !partial && <div className="chat-empty">
+        {!history.messages.length && !sending && <div className="chat-empty">
           <h3>今天想处理什么？</h3>
           {['帮我创建一个订单', '我想做一张报价单', '总结本月交付情况'].map((text) =>
             <button key={text} disabled={sending} onClick={() => setPrompt(text)}>{text}</button>)}
         </div>}
-        {history.messages.map((message) => {
-          const draft = history.drafts.find((item) => item.id === message.draftId);
-          return <article key={message.id} className={'message ' + message.role}>
-            <p>{message.text}</p>
-            {draft && (draft.resultId ? <small>已提交</small> : <Editor entity={draft.entity} operation={draft.operation} initial={draft.values}
-              formulas={formulas} draftId={draft.id} submit={async (values) => {
-                await api('draft', { conversationId: active, id: draft.id, values });
-                setReload((value) => value + 1);
-                await refreshHistory(active);
-              }} />)}
-          </article>;
-        })}
-        {partial && <article className="message assistant"><p>{partial}</p></article>}
-        {sending && !partial && <p className="muted" role="status">正在处理…</p>}
-        <div ref={chatEnd} />
+        {(history.messages.length > 0 || sending) && <Virtuoso
+          key={active}
+          ref={chatList}
+          className="message-scroller"
+          data={messageItems}
+          firstItemIndex={history.firstItemIndex}
+          initialTopMostItemIndex={{ index: 'LAST', align: 'end' }}
+          computeItemKey={(_, message) => message.id}
+          atBottomThreshold={28}
+          atBottomStateChange={(bottom) => { atBottom.current = bottom; setShowLatest(!bottom); }}
+          startReached={() => { if (!atBottom.current) void loadOlder(); }}
+          atTopStateChange={(top) => { if (top && !atBottom.current) void loadOlder(); }}
+          followOutput={(bottom) => bottom ? 'auto' : false}
+          increaseViewportBy={180}
+          itemContent={(_, message) => {
+            if (message.id === pendingMessage.id) return <div className="message-row">
+              {partial ? <article className="message assistant"><AgentMarkdown text={partial} streaming onOpenOrder={openOrder} /></article>
+                : <p className="muted" role="status">正在处理…</p>}
+            </div>;
+            const draft = message.draftId ? draftsById.get(message.draftId) : undefined;
+            const linkedQuote = draft?.entity === 'formulas' && draft.targetId ? draftsById.get(draft.targetId) : undefined;
+            const superseded = linkedQuote && linkedQuote.values.pendingFormulaDraftId !== draft?.id;
+            return <div className="message-row" data-message-id={message.id}>
+              <article className={'message ' + message.role}>
+                {message.role === 'assistant' ? <AgentMarkdown text={message.text} onOpenOrder={openOrder} /> : <p>{message.text}</p>}
+                {draft && (!draft.values.resumeMessageId || draft.values.resumeMessageId === message.id) &&
+                  (draft.resultId ? <small>已提交</small> : superseded ? <small>此公式表单已被更新</small>
+                    : draft.values.pendingFormulaDraftId ? <small>等待确认新公式</small>
+                    : <Editor entity={draft.entity} operation={draft.operation} initial={draft.values}
+                  formulas={formulas} defaultUseCount={defaultUseCount} formulaOptionsReady={formulaOptionsReady} draftId={draft.id}
+                  onAddFormula={draft.entity === 'quotes' && draft.operation === 'create' ? async (values) => {
+                    await api('quote-formula', { conversationId: active, quoteDraftId: draft.id, values });
+                    await refreshHistory(active);
+                  } : undefined}
+                  submit={async (values) => {
+                    const { id: resultId } = await api<{ id: string }>('draft', { conversationId: active, id: draft.id, values });
+                    if (session.current === active) setHistory((current) => ({
+                      ...current, drafts: current.drafts.map((item) => item.id === draft.id ? { ...item, resultId } : item),
+                    }));
+                    setReload((value) => value + 1);
+                    await refreshHistory(active);
+                  }} />)}
+              </article>
+            </div>;
+          }}
+        />}
+        {showLatest && <button className="jump-to-latest" type="button"
+          onClick={() => chatList.current?.scrollToIndex({ index: 'LAST', align: 'end' })}>跳到最新</button>}
       </div>
       <form className="composer" onSubmit={send}>
         {chatError && <p className="error" role="alert">{chatError}</p>}
         <label className="sr-only" htmlFor="prompt">聊天消息</label>
         <textarea id="prompt" value={prompt} onChange={(event) => setPrompt(event.target.value)}
-          placeholder="输入订单或报价需求…" maxLength={4000} rows={2} disabled={sending}
+          placeholder="输入订单或报价需求…" maxLength={4000} rows={2}
           onKeyDown={(event) => {
             if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
               event.preventDefault(); event.currentTarget.form?.requestSubmit();
             }
           }} />
-        <button type="submit" className="primary" disabled={sending || !prompt.trim()}>发送</button>
+        <button type="submit" className="primary" disabled={!prompt.trim()}>发送</button>
       </form>
     </aside>
     <dialog ref={editorDialog} onCancel={() => setEditor(null)} aria-labelledby="editor-title">
       {editor && <><h2 id="editor-title">{actionLabels[editor.operation]}{labels[editor.entity]}</h2>
         {editor.row && editor.operation !== 'create' && <p className="muted record-id">编号 {editor.row.id}</p>}
-        <Editor entity={editor.entity} operation={editor.operation} initial={editor.row || {}} formulas={formulas}
-          submit={saveRecord} cancel={() => setEditor(null)} /></>}
+        <Editor entity={editor.entity} operation={editor.operation} initial={editor.row || {}} formulas={formulas} defaultUseCount={defaultUseCount} formulaOptionsReady={formulaOptionsReady}
+          submit={saveRecord} cancel={() => setEditor(null)} onFormulaSaved={() => setReload((value) => value + 1)} /></>}
     </dialog>
   </main>;
 }
